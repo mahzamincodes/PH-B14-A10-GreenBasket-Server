@@ -4,6 +4,11 @@ import cors from 'cors';
 import { MongoClient } from 'mongodb';
 import 'dotenv/config';
 
+import {
+    createProductRouter,
+    type Product,
+} from './modules/products/product.route.js';
+
 const app = express();
 const PORT: number = Number(process.env.PORT) || 5000;
 
@@ -40,10 +45,15 @@ export async function connectToMongoDB(): Promise<MongoClient> {
 const connectedClient = await connectToMongoDB();
 
 const db = connectedClient.db('GreenBasket');
+
 const destinationCollection = db.collection('destinations');
+const productsCollection = db.collection<Product>('products');
+
+// Product Routes
+app.use('/api/products', createProductRouter(productsCollection));
 
 // Home Route
-app.get('/', (req: Request, res: Response) => {
+app.get('/', (_req: Request, res: Response) => {
     res.send('GreenBasket server is running!');
 });
 
