@@ -1,20 +1,34 @@
 
 import express, { type Request, type Response } from 'express';
 import cors from 'cors';
-import { MongoClient } from 'mongodb';
+import { MongoClient, type Document } from 'mongodb';
+import { toNodeHandler } from 'better-auth/node';
 import 'dotenv/config';
+
+import { createAuth } from './lib/auth.js';
 
 import {
     createProductRouter,
     type Product,
 } from './modules/products/product.route.js';
 
+import {
+    createOrderRouter,
+    type Order,
+} from './modules/orders/order.route.js';
+
+import { createAdminRouter } from './modules/admin/admin.route.js';
+
 const app = express();
 const PORT: number = Number(process.env.PORT) || 5000;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+// CORS Middleware
+app.use(
+    cors({
+        origin: 'http://localhost:3000',
+        credentials: true,
+    })
+);
 
 // MongoDB Credentials
 const DB_USER = process.env.DB_USER;
@@ -46,11 +60,35 @@ const connectedClient = await connectToMongoDB();
 
 const db = connectedClient.db('GreenBasket');
 
-const destinationCollection = db.collection('destinations');
+const usersCollection = db.collection<Document>('user');
 const productsCollection = db.collection<Product>('products');
+const ordersCollection = db.collection<Order>('orders');
+
+// Initialize Better Auth
+const auth = createAuth(connectedClient);
+
+// Better Auth Handler
+app.all('/api/auth/{*any}', toNodeHandler(auth));
+
+// Body Parser
+app.use(express.json());
 
 // Product Routes
 app.use('/api/products', createProductRouter(productsCollection));
+
+// Order Routes
+app.use('/api/orders', createOrderRouter(ordersCollection, auth));
+
+// Admin Routes
+app.use(
+    '/api/admin',
+    createAdminRouter(
+        usersCollection,
+        productsCollection,
+        ordersCollection,
+        auth
+    )
+);
 
 // Home Route
 app.get('/', (_req: Request, res: Response) => {
