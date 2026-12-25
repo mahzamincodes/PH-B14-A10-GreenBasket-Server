@@ -1,80 +1,180 @@
 
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import type { Collection, Document } from 'mongodb';
+import { ObjectId } from 'mongodb';
+import Stripe from 'stripe';
 import type { createAuth } from '../../lib/auth.js';
+import type { Product } from '../products/product.route.js';
+
+interface OrderItem {
+    productId: string;
+    name: string;
+    image: string;
+    storeName: string;
+    category: string;
+    unit: string;
+    price: number;
+    discount: number;
+    unitPrice: number;
+    quantity: number;
+    subtotal: number;
+}
+
+interface DeliveryInfo {
+    name: string;
+    phone: string;
+    address: string;
+}
 
 export interface Order extends Document {
     customerId: string;
+    customerEmail: string;
     orderNumber: string;
+    items: OrderItem[];
+    deliveryInfo: DeliveryInfo;
     status: 'PENDING' | 'PROCESSING' | 'DELIVERED' | 'CANCELLED';
+    paymentStatus: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+    paymentMethod: 'STRIPE';
+    stripeSessionId?: string;
+    transactionId?: string;
     totalAmount: number;
     createdAt: Date;
+    paidAt?: Date;
 }
 
 export const createOrderRouter = (
     ordersCollection: Collection<Order>,
-    auth: ReturnType<typeof createAuth>
+    productsCollection: Collection<Product>,
+    transactionsCollection: Collection<Document>,
+    auth: ReturnType<typeof createAuth>,
+    stripe: Stripe
 ) => {
     const router = Router();
 
+    // Authenticate Customer
+    const getCustomer = async (req: Request, res: Response) => {
+        const headers = new Headers(
+            Object.entries(req.headers).flatMap(([key, value]) =>
+                value === undefined
+                    ? []
+                    : [[key, Array.isArray(value) ? value.join(', ') : value]]
+            )
+        );
+
+        const session = await auth.api.getSession({ headers });
+
+        if (!session) {
+            res.status(401).json({ message: 'Unauthorized' });
+            return null;
+        }
+
+        if (session.user.accountRole !== 'USER') {
+            res.status(403).json({ message: 'Access denied' });
+            return null;
+        }
+
+        return session.user;
+    };
+
+    // Process a confirmed Stripe payment exactly once
+    const processPaidOrder = async (
+        order: Order,
+        checkoutSession: Stripe.Checkout.Session
+    ) => {
+        if (checkoutSession.payment_status !== 'paid') {
+            return;
+        }
+
+        const transactionId =
+            typeof checkoutSession.payment_intent === 'string'
+                ? checkoutSession.payment_intent
+                : checkoutSession.id;
+
+        const updateResult = await ordersCollection.updateOne(
+            {
+                _id: order._id,
+                paymentStatus: 'PENDING',
+            },
+            {
+                $set: {
+                    paymentStatus: 'PAID',
+                    status: 'PENDING',
+                    transactionId,
+                    paidAt: new Date(),
+                },
+            }
+        );
+
+        // Prevent duplicate stock deduction and transaction processing
+        if (updateResult.modifiedCount === 0) {
+            return;
+        }
+
+        for (const item of order.items) {
+            await productsCollection.updateOne(
+                {
+                    _id: new ObjectId(item.productId),
+                },
+                {
+                    $inc: {
+                        stock: -item.quantity,
+                    },
+                }
+            );
+        }
+
+        await transactionsCollection.updateOne(
+            {
+                orderId: order._id.toString(),
+            },
+            {
+                $set: {
+                    orderId: order._id.toString(),
+                    orderNumber: order.orderNumber,
+                    customerId: order.customerId,
+                    customerEmail: order.customerEmail,
+                    amount: order.totalAmount,
+                    currency: checkoutSession.currency || 'bdt',
+                    paymentStatus: 'PAID',
+                    paymentMethod: 'STRIPE',
+                    transactionId,
+                    createdAt: new Date(),
+                },
+            },
+            {
+                upsert: true,
+            }
+        );
+    };
+
     // Customer Dashboard
-    router.get('/customer/dashboard', async (req, res) => {
+    router.get('/customer/dashboard', async (req: Request, res: Response) => {
         try {
-            const headers = new Headers();
+            const customer = await getCustomer(req, res);
+            if (!customer) return;
 
-            for (const [key, value] of Object.entries(req.headers)) {
-                if (value === undefined) continue;
-
-                headers.set(
-                    key,
-                    Array.isArray(value) ? value.join(', ') : value
-                );
-            }
-
-            const session = await auth.api.getSession({ headers });
-
-            if (!session) {
-                res.status(401).json({
-                    success: false,
-                    message: 'Unauthorized',
-                });
-                return;
-            }
-
-            if (session.user.accountRole !== 'USER') {
-                res.status(403).json({
-                    success: false,
-                    message: 'Access denied',
-                });
-                return;
-            }
-
-            const customerId = session.user.id;
+            const customerId = customer.id;
 
             const [
                 totalOrders,
                 pendingOrders,
-                completedOrders,
+                deliveredOrders,
                 cancelledOrders,
                 recentOrders,
             ] = await Promise.all([
                 ordersCollection.countDocuments({ customerId }),
-
                 ordersCollection.countDocuments({
                     customerId,
                     status: { $in: ['PENDING', 'PROCESSING'] },
                 }),
-
                 ordersCollection.countDocuments({
                     customerId,
                     status: 'DELIVERED',
                 }),
-
                 ordersCollection.countDocuments({
                     customerId,
                     status: 'CANCELLED',
                 }),
-
                 ordersCollection
                     .find({ customerId })
                     .sort({ createdAt: -1 })
@@ -82,24 +182,469 @@ export const createOrderRouter = (
                     .toArray(),
             ]);
 
-            res.status(200).json({
-                success: true,
-                data: {
-                    stats: {
-                        totalOrders,
-                        pendingOrders,
-                        completedOrders,
-                        cancelledOrders,
-                    },
-                    recentOrders,
-                },
+            return res.json({
+                totalOrders,
+                pendingOrders,
+                deliveredOrders,
+                cancelledOrders,
+                recentOrders,
             });
         } catch (error) {
             console.error('Customer dashboard error:', error);
+            return res.status(500).json({
+                message: 'Failed to load dashboard',
+            });
+        }
+    });
 
-            res.status(500).json({
-                success: false,
-                message: 'Failed to retrieve customer dashboard',
+    // Get All Customer Orders
+    router.get('/customer/orders', async (req: Request, res: Response) => {
+        try {
+            const customer = await getCustomer(req, res);
+            if (!customer) return;
+
+            const orders = await ordersCollection
+                .find({ customerId: customer.id })
+                .sort({ createdAt: -1 })
+                .toArray();
+
+            return res.status(200).json({ orders });
+        } catch (error) {
+            console.error('Get customer orders error:', error);
+            return res.status(500).json({
+                message: 'Failed to load orders',
+            });
+        }
+    });
+
+    // Cancel Customer Order
+    router.post(
+        '/customer/orders/:orderId/cancel',
+        async (req: Request, res: Response) => {
+            try {
+                const customer = await getCustomer(req, res);
+                if (!customer) return;
+
+                const orderId = String(req.params.orderId);
+
+                if (!ObjectId.isValid(orderId)) {
+                    return res.status(400).json({
+                        message: 'Invalid order ID',
+                    });
+                }
+
+                const order = await ordersCollection.findOne({
+                    _id: new ObjectId(orderId),
+                    customerId: customer.id,
+                });
+
+                if (!order) {
+                    return res.status(404).json({
+                        message: 'Order not found',
+                    });
+                }
+
+                if (
+                    order.status !== 'PENDING' ||
+                    order.paymentStatus !== 'PENDING'
+                ) {
+                    return res.status(409).json({
+                        message: 'Only unpaid pending orders can be cancelled.',
+                    });
+                }
+
+                if (order.stripeSessionId) {
+                    const checkoutSession =
+                        await stripe.checkout.sessions.retrieve(
+                            order.stripeSessionId
+                        );
+
+                    if (
+                        checkoutSession.payment_status === 'paid' ||
+                        checkoutSession.status === 'complete'
+                    ) {
+                        return res.status(409).json({
+                            message: 'This order has already been paid or completed.',
+                        });
+                    }
+
+                    if (checkoutSession.status === 'open') {
+                        await stripe.checkout.sessions.expire(
+                            order.stripeSessionId
+                        );
+                    }
+                }
+
+                const result = await ordersCollection.updateOne(
+                    {
+                        _id: new ObjectId(orderId),
+                        customerId: customer.id,
+                        status: 'PENDING',
+                        paymentStatus: 'PENDING',
+                    },
+                    {
+                        $set: {
+                            status: 'CANCELLED',
+                            paymentStatus: 'EXPIRED',
+                        },
+                    }
+                );
+
+                if (result.modifiedCount !== 1) {
+                    return res.status(409).json({
+                        message: 'Order status changed. Please refresh and try again.',
+                    });
+                }
+
+                return res.status(200).json({
+                    message: 'Order cancelled successfully',
+                });
+            } catch (error) {
+                console.error('Cancel customer order error:', error);
+                return res.status(500).json({
+                    message: 'Failed to cancel order',
+                });
+            }
+        }
+    );
+
+    // Create Stripe Checkout Session
+    router.post('/checkout/session', async (req: Request, res: Response) => {
+        let createdOrderId: ObjectId | null = null;
+
+        try {
+            const customer = await getCustomer(req, res);
+            if (!customer) return;
+
+            const { items, deliveryInfo } = req.body;
+
+            if (!Array.isArray(items) || items.length === 0) {
+                return res.status(400).json({
+                    message: 'Cart is empty',
+                });
+            }
+
+            if (
+                !deliveryInfo ||
+                typeof deliveryInfo.name !== 'string' ||
+                typeof deliveryInfo.phone !== 'string' ||
+                typeof deliveryInfo.address !== 'string' ||
+                !deliveryInfo.name.trim() ||
+                !deliveryInfo.phone.trim() ||
+                !deliveryInfo.address.trim()
+            ) {
+                return res.status(400).json({
+                    message: 'Valid delivery information is required',
+                });
+            }
+
+            const quantities = new Map<string, number>();
+
+            for (const item of items) {
+                if (
+                    typeof item.productId !== 'string' ||
+                    !ObjectId.isValid(item.productId) ||
+                    !Number.isInteger(item.quantity) ||
+                    item.quantity < 1
+                ) {
+                    return res.status(400).json({
+                        message: 'Invalid cart item',
+                    });
+                }
+
+                quantities.set(
+                    item.productId,
+                    (quantities.get(item.productId) || 0) + item.quantity
+                );
+            }
+
+            const productIds = [...quantities.keys()].map(
+                (id) => new ObjectId(id)
+            );
+
+            const products = await productsCollection
+                .find({
+                    _id: { $in: productIds },
+                    isActive: true,
+                })
+                .toArray();
+
+            if (products.length !== productIds.length) {
+                return res.status(400).json({
+                    message: 'Some products are unavailable',
+                });
+            }
+
+            const orderItems: OrderItem[] = [];
+
+            for (const product of products) {
+                const quantity =
+                    quantities.get(product._id.toString()) || 0;
+
+                if (product.stock < quantity) {
+                    return res.status(400).json({
+                        message: `${product.name} has insufficient stock`,
+                    });
+                }
+
+                const unitPrice =
+                    product.price -
+                    (product.price * product.discount) / 100;
+
+                orderItems.push({
+                    productId: product._id.toString(),
+                    name: product.name,
+                    image: product.image,
+                    storeName: product.storeName,
+                    category: product.category,
+                    unit: product.unit,
+                    price: product.price,
+                    discount: product.discount,
+                    unitPrice,
+                    quantity,
+                    subtotal: unitPrice * quantity,
+                });
+            }
+
+            const totalAmount = orderItems.reduce(
+                (total, item) => total + item.subtotal,
+                0
+            );
+
+            const orderNumber = `GB-${Date.now()}`;
+            const clientUrl =
+                process.env.CLIENT_URL || 'http://localhost:3000';
+
+            const order: Order = {
+                customerId: customer.id,
+                customerEmail: customer.email,
+                orderNumber,
+                items: orderItems,
+                deliveryInfo: {
+                    name: deliveryInfo.name.trim(),
+                    phone: deliveryInfo.phone.trim(),
+                    address: deliveryInfo.address.trim(),
+                },
+                status: 'PENDING',
+                paymentStatus: 'PENDING',
+                paymentMethod: 'STRIPE',
+                totalAmount,
+                createdAt: new Date(),
+            };
+
+            const insertResult = await ordersCollection.insertOne(order);
+            createdOrderId = insertResult.insertedId;
+
+            const checkoutSession =
+                await stripe.checkout.sessions.create({
+                    mode: 'payment',
+                    customer_email: customer.email,
+                    line_items: orderItems.map((item) => ({
+                        price_data: {
+                            currency: process.env.STRIPE_CURRENCY || 'bdt',
+                            product_data: {
+                                name: item.name,
+                                description: `${item.quantity} ${item.unit}`,
+                            },
+                            unit_amount: Math.round(item.unitPrice * 100),
+                        },
+                        quantity: item.quantity,
+                    })),
+                    metadata: {
+                        orderId: createdOrderId.toString(),
+                        customerId: customer.id,
+                        orderNumber,
+                    },
+                    success_url: `${clientUrl}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+                    cancel_url: `${clientUrl}/checkout/cancel?order_id=${createdOrderId.toString()}`,
+                });
+
+            await ordersCollection.updateOne(
+                { _id: createdOrderId },
+                {
+                    $set: {
+                        stripeSessionId: checkoutSession.id,
+                    },
+                }
+            );
+
+            return res.status(200).json({
+                checkoutUrl: checkoutSession.url,
+                orderId: createdOrderId.toString(),
+                orderNumber,
+            });
+        } catch (error) {
+            console.error('Checkout session error:', error);
+
+            if (createdOrderId) {
+                await ordersCollection.deleteOne({
+                    _id: createdOrderId,
+                });
+            }
+
+            return res.status(500).json({
+                message: 'Failed to create checkout session',
+            });
+        }
+    });
+
+    // Verify Stripe Checkout Session
+    // Also reconciles a paid session if its webhook was missed
+    router.get(
+        '/checkout/session/:sessionId',
+        async (req: Request, res: Response) => {
+            try {
+                const customer = await getCustomer(req, res);
+                if (!customer) return;
+
+                const sessionId = req.params.sessionId;
+
+                if (!sessionId || typeof sessionId !== 'string') {
+                    return res.status(400).json({
+                        message: 'Invalid checkout session ID',
+                    });
+                }
+
+                const checkoutSession =
+                    await stripe.checkout.sessions.retrieve(sessionId);
+
+                const metadata = checkoutSession.metadata;
+
+                if (
+                    metadata?.customerId !== customer.id ||
+                    !metadata.orderId ||
+                    !ObjectId.isValid(metadata.orderId)
+                ) {
+                    return res.status(403).json({
+                        message: 'Invalid checkout session',
+                    });
+                }
+
+                const order = await ordersCollection.findOne({
+                    _id: new ObjectId(metadata.orderId),
+                    customerId: customer.id,
+                    stripeSessionId: sessionId,
+                });
+
+                if (!order) {
+                    return res.status(404).json({
+                        message: 'Order not found',
+                    });
+                }
+
+                // Update MongoDB if Stripe confirms payment
+                if (
+                    checkoutSession.payment_status === 'paid' &&
+                    order.paymentStatus === 'PENDING'
+                ) {
+                    await processPaidOrder(order, checkoutSession);
+                }
+
+                const updatedOrder = await ordersCollection.findOne({
+                    _id: order._id,
+                    customerId: customer.id,
+                });
+
+                return res.status(200).json({
+                    paymentStatus: updatedOrder?.paymentStatus,
+                    orderStatus: updatedOrder?.status,
+                    orderNumber: updatedOrder?.orderNumber,
+                    totalAmount: updatedOrder?.totalAmount,
+                    createdAt: updatedOrder?.createdAt,
+                });
+            } catch (error) {
+                console.error('Checkout verification error:', error);
+
+                return res.status(500).json({
+                    message: 'Failed to verify payment',
+                });
+            }
+        }
+    );
+
+    // Stripe Webhook
+    router.post('/webhook', async (req: Request, res: Response) => {
+        const signature = req.headers['stripe-signature'];
+        const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+        if (!signature || !webhookSecret) {
+            return res.status(400).send(
+                'Missing Stripe webhook signature or secret'
+            );
+        }
+
+        let event: Stripe.Event;
+
+        try {
+            event = stripe.webhooks.constructEvent(
+                req.body,
+                signature,
+                webhookSecret
+            );
+        } catch (error) {
+            console.error('Webhook signature verification failed:', error);
+            return res.status(400).send('Invalid webhook signature');
+        }
+
+        try {
+            if (event.type === 'checkout.session.completed') {
+                const checkoutSession =
+                    event.data.object as Stripe.Checkout.Session;
+
+                if (
+                    checkoutSession.payment_status !== 'paid' ||
+                    !checkoutSession.metadata?.orderId ||
+                    !ObjectId.isValid(checkoutSession.metadata.orderId)
+                ) {
+                    return res.status(200).json({
+                        received: true,
+                    });
+                }
+
+                const order = await ordersCollection.findOne({
+                    _id: new ObjectId(checkoutSession.metadata.orderId),
+                    customerId: checkoutSession.metadata.customerId,
+                    stripeSessionId: checkoutSession.id,
+                });
+
+                if (order) {
+                    await processPaidOrder(order, checkoutSession);
+                }
+            }
+
+            if (event.type === 'checkout.session.expired') {
+                const checkoutSession =
+                    event.data.object as Stripe.Checkout.Session;
+
+                if (
+                    checkoutSession.metadata?.orderId &&
+                    ObjectId.isValid(checkoutSession.metadata.orderId)
+                ) {
+                    await ordersCollection.updateOne(
+                        {
+                            _id: new ObjectId(
+                                checkoutSession.metadata.orderId
+                            ),
+                            paymentStatus: 'PENDING',
+                        },
+                        {
+                            $set: {
+                                paymentStatus: 'EXPIRED',
+                                status: 'CANCELLED',
+                            },
+                        }
+                    );
+                }
+            }
+
+            return res.status(200).json({
+                received: true,
+            });
+        } catch (error) {
+            console.error('Webhook processing error:', error);
+
+            return res.status(500).json({
+                message: 'Webhook processing failed',
             });
         }
     });
