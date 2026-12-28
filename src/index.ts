@@ -1,4 +1,3 @@
-
 import express, { type Request, type Response } from 'express';
 import cors from 'cors';
 import { MongoClient, type Document } from 'mongodb';
@@ -16,6 +15,7 @@ import {
     type Order,
 } from './modules/orders/order.route.js';
 import { createAdminRouter } from './modules/admin/admin.route.js';
+import { createManagerRouter } from './modules/manager/manager.route.js';
 
 const app = express();
 const PORT: number = Number(process.env.PORT) || 5000;
@@ -99,6 +99,17 @@ app.use(
 app.use(
     '/api/admin',
     createAdminRouter(
+        usersCollection,
+        productsCollection,
+        ordersCollection,
+        auth
+    )
+);
+
+// Store Manager Routes
+app.use(
+    '/api/manager',
+    createManagerRouter(
         usersCollection,
         productsCollection,
         ordersCollection,

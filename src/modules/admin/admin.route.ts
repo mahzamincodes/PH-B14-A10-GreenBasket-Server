@@ -1,5 +1,5 @@
-
 import { Router } from 'express';
+import { ObjectId } from 'mongodb';
 import type { Collection, Document } from 'mongodb';
 import type { createAuth } from '../../lib/auth.js';
 import type { Product } from '../products/product.route.js';
@@ -29,13 +29,17 @@ export const createAdminRouter = (
 
         if (!session) return { session: null, headers };
 
-        if (session.user.accountRole !== 'ADMIN' || session.user.role !== 'ADMIN') {
+        if (
+            session.user.accountRole !== 'ADMIN' ||
+            session.user.role !== 'ADMIN'
+        ) {
             return { session: null, headers, forbidden: true };
         }
 
         return { session, headers };
     };
 
+    // Admin Overview
     router.get('/overview', async (req, res) => {
         try {
             const { session, forbidden } = await getAdminSession(req);
@@ -98,6 +102,46 @@ export const createAdminRouter = (
         }
     });
 
+    // Get existing Store names
+    router.get('/stores', async (req, res) => {
+        try {
+            const { session, forbidden } = await getAdminSession(req);
+
+            if (!session) {
+                res.status(forbidden ? 403 : 401).json({
+                    success: false,
+                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                });
+                return;
+            }
+
+            const storeNames = await productsCollection.distinct('storeName', {
+                storeName: { $type: 'string', $ne: '' },
+            });
+
+            const stores = storeNames
+                .filter(
+                    (storeName): storeName is string =>
+                        typeof storeName === 'string' &&
+                        storeName.trim().length > 0
+                )
+                .sort((a, b) => a.localeCompare(b));
+
+            res.status(200).json({
+                success: true,
+                message: 'Stores retrieved successfully',
+                data: stores,
+            });
+        } catch (error) {
+            console.error('Admin stores retrieval error:', error);
+
+            res.status(500).json({
+                success: false,
+                message: 'Failed to retrieve stores',
+            });
+        }
+    });
+
     // Get all Store Managers
     router.get('/store-managers', async (req, res) => {
         try {
@@ -122,6 +166,7 @@ export const createAdminRouter = (
                             image: 1,
                             banned: 1,
                             createdAt: 1,
+                            assignedStoreName: 1,
                         },
                     }
                 )
@@ -137,6 +182,7 @@ export const createAdminRouter = (
                     image: manager.image ?? null,
                     isActive: manager.banned !== true,
                     createdAt: manager.createdAt,
+                    assignedStoreName: manager.assignedStoreName ?? null,
                 })),
             });
         } catch (error) {
@@ -145,6 +191,104 @@ export const createAdminRouter = (
             res.status(500).json({
                 success: false,
                 message: 'Failed to retrieve Store Managers',
+            });
+        }
+    });
+
+    // Assign or unassign a Store
+    router.patch('/store-managers/:id/store', async (req, res) => {
+        try {
+            const { session, forbidden } = await getAdminSession(req);
+
+            if (!session) {
+                res.status(forbidden ? 403 : 401).json({
+                    success: false,
+                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                });
+                return;
+            }
+
+            const { id } = req.params;
+            const { assignedStoreName } = req.body;
+
+            if (!ObjectId.isValid(id)) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid Store Manager ID',
+                });
+                return;
+            }
+
+            if (
+                assignedStoreName !== null &&
+                (typeof assignedStoreName !== 'string' ||
+                    !assignedStoreName.trim())
+            ) {
+                res.status(400).json({
+                    success: false,
+                    message: 'A valid assignedStoreName or null is required',
+                });
+                return;
+            }
+
+            const manager = await usersCollection.findOne({
+                _id: new ObjectId(id),
+                accountRole: 'STORE_MANAGER',
+            });
+
+            if (!manager) {
+                res.status(404).json({
+                    success: false,
+                    message: 'Store Manager not found',
+                });
+                return;
+            }
+
+            if (assignedStoreName === null) {
+                await usersCollection.updateOne(
+                    { _id: new ObjectId(id), accountRole: 'STORE_MANAGER' },
+                    { $unset: { assignedStoreName: '' } }
+                );
+            } else {
+                const storeName = assignedStoreName.trim();
+
+                const existingStore = await productsCollection.findOne({
+                    storeName,
+                });
+
+                if (!existingStore) {
+                    res.status(400).json({
+                        success: false,
+                        message: 'Selected store does not exist',
+                    });
+                    return;
+                }
+
+                await usersCollection.updateOne(
+                    { _id: new ObjectId(id), accountRole: 'STORE_MANAGER' },
+                    { $set: { assignedStoreName: storeName } }
+                );
+            }
+
+            res.status(200).json({
+                success: true,
+                message:
+                    assignedStoreName === null
+                        ? 'Store assignment removed successfully'
+                        : 'Store assigned successfully',
+                data: {
+                    assignedStoreName:
+                        assignedStoreName === null
+                            ? null
+                            : assignedStoreName.trim(),
+                },
+            });
+        } catch (error) {
+            console.error('Store assignment error:', error);
+
+            res.status(500).json({
+                success: false,
+                message: 'Failed to update Store assignment',
             });
         }
     });
@@ -165,6 +309,14 @@ export const createAdminRouter = (
             const { id } = req.params;
             const { isActive } = req.body;
 
+            if (!ObjectId.isValid(id)) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid Store Manager ID',
+                });
+                return;
+            }
+
             if (typeof isActive !== 'boolean') {
                 res.status(400).json({
                     success: false,
@@ -174,7 +326,7 @@ export const createAdminRouter = (
             }
 
             const manager = await usersCollection.findOne({
-                _id: new (await import('mongodb')).ObjectId(id),
+                _id: new ObjectId(id),
                 accountRole: 'STORE_MANAGER',
             });
 

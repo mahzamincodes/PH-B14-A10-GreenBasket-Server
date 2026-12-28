@@ -1,4 +1,3 @@
-
 import { Router, type Request, type Response } from 'express';
 import type { Collection, Document } from 'mongodb';
 import { ObjectId } from 'mongodb';
@@ -26,6 +25,11 @@ interface DeliveryInfo {
     address: string;
 }
 
+interface StoreOrderStatus {
+    storeName: string;
+    status: 'PENDING' | 'PROCESSING' | 'DELIVERED';
+}
+
 export interface Order extends Document {
     customerId: string;
     customerEmail: string;
@@ -33,6 +37,7 @@ export interface Order extends Document {
     items: OrderItem[];
     deliveryInfo: DeliveryInfo;
     status: 'PENDING' | 'PROCESSING' | 'DELIVERED' | 'CANCELLED';
+    storeStatuses?: StoreOrderStatus[];
     paymentStatus: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
     paymentMethod: 'STRIPE';
     stripeSessionId?: string;
@@ -99,6 +104,16 @@ export const createOrderRouter = (
                 $set: {
                     paymentStatus: 'PAID',
                     status: 'PENDING',
+                    storeStatuses:
+                        order.storeStatuses ??
+                        [
+                            ...new Set(
+                                order.items.map((item) => item.storeName)
+                            ),
+                        ].map((storeName) => ({
+                            storeName,
+                            status: 'PENDING' as const,
+                        })),
                     transactionId,
                     paidAt: new Date(),
                 },
@@ -249,7 +264,8 @@ export const createOrderRouter = (
                     order.paymentStatus !== 'PENDING'
                 ) {
                     return res.status(409).json({
-                        message: 'Only unpaid pending orders can be cancelled.',
+                        message:
+                            'Only unpaid pending orders can be cancelled.',
                     });
                 }
 
@@ -264,7 +280,8 @@ export const createOrderRouter = (
                         checkoutSession.status === 'complete'
                     ) {
                         return res.status(409).json({
-                            message: 'This order has already been paid or completed.',
+                            message:
+                                'This order has already been paid or completed.',
                         });
                     }
 
@@ -292,7 +309,8 @@ export const createOrderRouter = (
 
                 if (result.modifiedCount !== 1) {
                     return res.status(409).json({
-                        message: 'Order status changed. Please refresh and try again.',
+                        message:
+                            'Order status changed. Please refresh and try again.',
                     });
                 }
 
@@ -426,6 +444,12 @@ export const createOrderRouter = (
                     address: deliveryInfo.address.trim(),
                 },
                 status: 'PENDING',
+                storeStatuses: [
+                    ...new Set(orderItems.map((item) => item.storeName)),
+                ].map((storeName) => ({
+                    storeName,
+                    status: 'PENDING' as const,
+                })),
                 paymentStatus: 'PENDING',
                 paymentMethod: 'STRIPE',
                 totalAmount,
