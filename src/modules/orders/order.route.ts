@@ -1,9 +1,12 @@
+
 import { Router, type Request, type Response } from 'express';
 import type { Collection, Document } from 'mongodb';
 import { ObjectId } from 'mongodb';
 import Stripe from 'stripe';
 import type { createAuth } from '../../lib/auth.js';
 import type { Product } from '../products/product.route.js';
+
+const DELIVERY_CHARGE = 60;
 
 interface OrderItem {
     productId: string;
@@ -44,6 +47,9 @@ export interface Order extends Document {
     paymentMethod: 'STRIPE';
     stripeSessionId?: string;
     transactionId?: string;
+    subtotal: number;
+    discountAmount: number;
+    deliveryCharge: number;
     totalAmount: number;
     createdAt: Date;
     paidAt?: Date;
@@ -458,10 +464,20 @@ export const createOrderRouter = (
                 });
             }
 
-            const totalAmount = orderItems.reduce(
+            // Calculate original subtotal, discount and final payable
+            const subtotal = orderItems.reduce(
+                (total, item) => total + item.price * item.quantity,
+                0
+            );
+
+            const discountedSubtotal = orderItems.reduce(
                 (total, item) => total + item.subtotal,
                 0
             );
+
+            const discountAmount = subtotal - discountedSubtotal;
+            const deliveryCharge = DELIVERY_CHARGE;
+            const totalAmount = discountedSubtotal + deliveryCharge;
 
             const orderNumber = `GB-${Date.now()}`;
             const clientUrl =
@@ -486,6 +502,9 @@ export const createOrderRouter = (
                 })),
                 paymentStatus: 'PENDING',
                 paymentMethod: 'STRIPE',
+                subtotal,
+                discountAmount,
+                deliveryCharge,
                 totalAmount,
                 createdAt: new Date(),
             };
@@ -497,17 +516,33 @@ export const createOrderRouter = (
                 await stripe.checkout.sessions.create({
                     mode: 'payment',
                     customer_email: customer.email,
-                    line_items: orderItems.map((item) => ({
-                        price_data: {
-                            currency: process.env.STRIPE_CURRENCY || 'bdt',
-                            product_data: {
-                                name: item.name,
-                                description: `${item.quantity} ${item.unit}`,
+                    line_items: [
+                        ...orderItems.map((item) => ({
+                            price_data: {
+                                currency:
+                                    process.env.STRIPE_CURRENCY || 'bdt',
+                                product_data: {
+                                    name: item.name,
+                                    description: `${item.quantity} ${item.unit}`,
+                                },
+                                unit_amount: Math.round(
+                                    item.unitPrice * 100
+                                ),
                             },
-                            unit_amount: Math.round(item.unitPrice * 100),
+                            quantity: item.quantity,
+                        })),
+                        {
+                            price_data: {
+                                currency:
+                                    process.env.STRIPE_CURRENCY || 'bdt',
+                                product_data: {
+                                    name: 'Delivery Charge',
+                                },
+                                unit_amount: DELIVERY_CHARGE * 100,
+                            },
+                            quantity: 1,
                         },
-                        quantity: item.quantity,
-                    })),
+                    ],
                     metadata: {
                         orderId: createdOrderId.toString(),
                         customerId: customer.id,
@@ -532,7 +567,9 @@ export const createOrderRouter = (
             await saveTransaction(
                 order,
                 'PENDING',
-                checkoutSession.currency || process.env.STRIPE_CURRENCY || 'bdt',
+                checkoutSession.currency ||
+                    process.env.STRIPE_CURRENCY ||
+                    'bdt',
                 ''
             );
 
@@ -642,6 +679,9 @@ export const createOrderRouter = (
                     paymentStatus: updatedOrder?.paymentStatus,
                     orderStatus: updatedOrder?.status,
                     orderNumber: updatedOrder?.orderNumber,
+                    subtotal: updatedOrder?.subtotal,
+                    discountAmount: updatedOrder?.discountAmount,
+                    deliveryCharge: updatedOrder?.deliveryCharge,
                     totalAmount: updatedOrder?.totalAmount,
                     createdAt: updatedOrder?.createdAt,
                 });
