@@ -30,6 +30,8 @@ interface StoreOrderStatus {
     status: 'PENDING' | 'PROCESSING' | 'DELIVERED';
 }
 
+type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+
 export interface Order extends Document {
     customerId: string;
     customerEmail: string;
@@ -38,7 +40,7 @@ export interface Order extends Document {
     deliveryInfo: DeliveryInfo;
     status: 'PENDING' | 'PROCESSING' | 'DELIVERED' | 'CANCELLED';
     storeStatuses?: StoreOrderStatus[];
-    paymentStatus: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+    paymentStatus: PaymentStatus;
     paymentMethod: 'STRIPE';
     stripeSessionId?: string;
     transactionId?: string;
@@ -81,6 +83,39 @@ export const createOrderRouter = (
         return session.user;
     };
 
+    // Save or update one transaction for an order
+    const saveTransaction = async (
+        order: Order,
+        paymentStatus: PaymentStatus,
+        currency: string = process.env.STRIPE_CURRENCY || 'bdt',
+        transactionId = ''
+    ) => {
+        await transactionsCollection.updateOne(
+            {
+                orderId: order._id.toString(),
+            },
+            {
+                $set: {
+                    orderId: order._id.toString(),
+                    orderNumber: order.orderNumber,
+                    customerId: order.customerId,
+                    customerEmail: order.customerEmail,
+                    amount: order.totalAmount,
+                    currency,
+                    paymentStatus,
+                    paymentMethod: 'STRIPE',
+                    transactionId,
+                },
+                $setOnInsert: {
+                    createdAt: order.createdAt,
+                },
+            },
+            {
+                upsert: true,
+            }
+        );
+    };
+
     // Process a confirmed Stripe payment exactly once
     const processPaidOrder = async (
         order: Order,
@@ -120,7 +155,7 @@ export const createOrderRouter = (
             }
         );
 
-        // Prevent duplicate stock deduction and transaction processing
+        // Prevent duplicate stock deduction
         if (updateResult.modifiedCount === 0) {
             return;
         }
@@ -138,27 +173,12 @@ export const createOrderRouter = (
             );
         }
 
-        await transactionsCollection.updateOne(
-            {
-                orderId: order._id.toString(),
-            },
-            {
-                $set: {
-                    orderId: order._id.toString(),
-                    orderNumber: order.orderNumber,
-                    customerId: order.customerId,
-                    customerEmail: order.customerEmail,
-                    amount: order.totalAmount,
-                    currency: checkoutSession.currency || 'bdt',
-                    paymentStatus: 'PAID',
-                    paymentMethod: 'STRIPE',
-                    transactionId,
-                    createdAt: new Date(),
-                },
-            },
-            {
-                upsert: true,
-            }
+        // Update the existing PENDING transaction to PAID
+        await saveTransaction(
+            order,
+            'PAID',
+            checkoutSession.currency || 'bdt',
+            transactionId
         );
     };
 
@@ -206,6 +226,7 @@ export const createOrderRouter = (
             });
         } catch (error) {
             console.error('Customer dashboard error:', error);
+
             return res.status(500).json({
                 message: 'Failed to load dashboard',
             });
@@ -226,6 +247,7 @@ export const createOrderRouter = (
             return res.status(200).json({ orders });
         } catch (error) {
             console.error('Get customer orders error:', error);
+
             return res.status(500).json({
                 message: 'Failed to load orders',
             });
@@ -269,8 +291,10 @@ export const createOrderRouter = (
                     });
                 }
 
+                let checkoutSession: Stripe.Checkout.Session | null = null;
+
                 if (order.stripeSessionId) {
-                    const checkoutSession =
+                    checkoutSession =
                         await stripe.checkout.sessions.retrieve(
                             order.stripeSessionId
                         );
@@ -314,11 +338,20 @@ export const createOrderRouter = (
                     });
                 }
 
+                // Update the matching transaction
+                await saveTransaction(
+                    order,
+                    'EXPIRED',
+                    checkoutSession?.currency || 'bdt',
+                    ''
+                );
+
                 return res.status(200).json({
                     message: 'Order cancelled successfully',
                 });
             } catch (error) {
                 console.error('Cancel customer order error:', error);
+
                 return res.status(500).json({
                     message: 'Failed to cancel order',
                 });
@@ -329,6 +362,7 @@ export const createOrderRouter = (
     // Create Stripe Checkout Session
     router.post('/checkout/session', async (req: Request, res: Response) => {
         let createdOrderId: ObjectId | null = null;
+        let createdSessionId: string | null = null;
 
         try {
             const customer = await getCustomer(req, res);
@@ -483,6 +517,8 @@ export const createOrderRouter = (
                     cancel_url: `${clientUrl}/checkout/cancel?order_id=${createdOrderId.toString()}`,
                 });
 
+            createdSessionId = checkoutSession.id;
+
             await ordersCollection.updateOne(
                 { _id: createdOrderId },
                 {
@@ -490,6 +526,14 @@ export const createOrderRouter = (
                         stripeSessionId: checkoutSession.id,
                     },
                 }
+            );
+
+            // Save PENDING transaction when checkout is created
+            await saveTransaction(
+                order,
+                'PENDING',
+                checkoutSession.currency || process.env.STRIPE_CURRENCY || 'bdt',
+                ''
             );
 
             return res.status(200).json({
@@ -500,7 +544,32 @@ export const createOrderRouter = (
         } catch (error) {
             console.error('Checkout session error:', error);
 
+            // Clean up an incomplete checkout
+            if (createdSessionId) {
+                try {
+                    const session =
+                        await stripe.checkout.sessions.retrieve(
+                            createdSessionId
+                        );
+
+                    if (session.status === 'open') {
+                        await stripe.checkout.sessions.expire(
+                            createdSessionId
+                        );
+                    }
+                } catch (cleanupError) {
+                    console.error(
+                        'Checkout cleanup error:',
+                        cleanupError
+                    );
+                }
+            }
+
             if (createdOrderId) {
+                await transactionsCollection.deleteOne({
+                    orderId: createdOrderId.toString(),
+                });
+
                 await ordersCollection.deleteOne({
                     _id: createdOrderId,
                 });
@@ -556,7 +625,7 @@ export const createOrderRouter = (
                     });
                 }
 
-                // Update MongoDB if Stripe confirms payment
+                // Reconcile payment if Stripe confirms it
                 if (
                     checkoutSession.payment_status === 'paid' &&
                     order.paymentStatus === 'PENDING'
@@ -607,36 +676,37 @@ export const createOrderRouter = (
             );
         } catch (error) {
             console.error('Webhook signature verification failed:', error);
+
             return res.status(400).send('Invalid webhook signature');
         }
 
         try {
+            // Successful payment
             if (event.type === 'checkout.session.completed') {
                 const checkoutSession =
                     event.data.object as Stripe.Checkout.Session;
 
                 if (
-                    checkoutSession.payment_status !== 'paid' ||
-                    !checkoutSession.metadata?.orderId ||
-                    !ObjectId.isValid(checkoutSession.metadata.orderId)
+                    checkoutSession.payment_status === 'paid' &&
+                    checkoutSession.metadata?.orderId &&
+                    ObjectId.isValid(checkoutSession.metadata.orderId)
                 ) {
-                    return res.status(200).json({
-                        received: true,
+                    const order = await ordersCollection.findOne({
+                        _id: new ObjectId(
+                            checkoutSession.metadata.orderId
+                        ),
+                        customerId: checkoutSession.metadata.customerId,
+                        stripeSessionId: checkoutSession.id,
                     });
-                }
 
-                const order = await ordersCollection.findOne({
-                    _id: new ObjectId(checkoutSession.metadata.orderId),
-                    customerId: checkoutSession.metadata.customerId,
-                    stripeSessionId: checkoutSession.id,
-                });
-
-                if (order) {
-                    await processPaidOrder(order, checkoutSession);
+                    if (order) {
+                        await processPaidOrder(order, checkoutSession);
+                    }
                 }
             }
 
-            if (event.type === 'checkout.session.expired') {
+            // Delayed payment succeeded
+            if (event.type === 'checkout.session.async_payment_succeeded') {
                 const checkoutSession =
                     event.data.object as Stripe.Checkout.Session;
 
@@ -644,20 +714,95 @@ export const createOrderRouter = (
                     checkoutSession.metadata?.orderId &&
                     ObjectId.isValid(checkoutSession.metadata.orderId)
                 ) {
-                    await ordersCollection.updateOne(
-                        {
-                            _id: new ObjectId(
-                                checkoutSession.metadata.orderId
-                            ),
-                            paymentStatus: 'PENDING',
-                        },
-                        {
-                            $set: {
-                                paymentStatus: 'EXPIRED',
-                                status: 'CANCELLED',
+                    const order = await ordersCollection.findOne({
+                        _id: new ObjectId(
+                            checkoutSession.metadata.orderId
+                        ),
+                        stripeSessionId: checkoutSession.id,
+                    });
+
+                    if (order) {
+                        await processPaidOrder(order, checkoutSession);
+                    }
+                }
+            }
+
+            // Checkout session expired
+            if (event.type === 'checkout.session.expired') {
+                const checkoutSession =
+                    event.data.object as Stripe.Checkout.Session;
+
+                const orderId = checkoutSession.metadata?.orderId;
+
+                if (orderId && ObjectId.isValid(orderId)) {
+                    const order = await ordersCollection.findOne({
+                        _id: new ObjectId(orderId),
+                        stripeSessionId: checkoutSession.id,
+                    });
+
+                    if (order && order.paymentStatus === 'PENDING') {
+                        await ordersCollection.updateOne(
+                            {
+                                _id: order._id,
+                                paymentStatus: 'PENDING',
                             },
-                        }
-                    );
+                            {
+                                $set: {
+                                    paymentStatus: 'EXPIRED',
+                                    status: 'CANCELLED',
+                                },
+                            }
+                        );
+
+                        await saveTransaction(
+                            order,
+                            'EXPIRED',
+                            checkoutSession.currency || 'bdt',
+                            ''
+                        );
+                    }
+                }
+            }
+
+            // Confirmed delayed payment failure
+            if (event.type === 'checkout.session.async_payment_failed') {
+                const checkoutSession =
+                    event.data.object as Stripe.Checkout.Session;
+
+                const orderId = checkoutSession.metadata?.orderId;
+
+                if (orderId && ObjectId.isValid(orderId)) {
+                    const order = await ordersCollection.findOne({
+                        _id: new ObjectId(orderId),
+                        stripeSessionId: checkoutSession.id,
+                    });
+
+                    if (order && order.paymentStatus === 'PENDING') {
+                        await ordersCollection.updateOne(
+                            {
+                                _id: order._id,
+                                paymentStatus: 'PENDING',
+                            },
+                            {
+                                $set: {
+                                    paymentStatus: 'FAILED',
+                                    status: 'CANCELLED',
+                                },
+                            }
+                        );
+
+                        const transactionId =
+                            typeof checkoutSession.payment_intent === 'string'
+                                ? checkoutSession.payment_intent
+                                : '';
+
+                        await saveTransaction(
+                            order,
+                            'FAILED',
+                            checkoutSession.currency || 'bdt',
+                            transactionId
+                        );
+                    }
                 }
             }
 

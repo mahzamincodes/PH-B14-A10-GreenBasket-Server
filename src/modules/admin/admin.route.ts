@@ -5,15 +5,20 @@ import type { createAuth } from '../../lib/auth.js';
 import type { Product } from '../products/product.route.js';
 import type { Order } from '../orders/order.route.js';
 
+type PaymentStatus = 'PAID' | 'PENDING' | 'FAILED' | 'EXPIRED';
+
 export const createAdminRouter = (
     usersCollection: Collection<Document>,
     productsCollection: Collection<Product>,
     ordersCollection: Collection<Order>,
+    transactionsCollection: Collection<Document>,
     auth: ReturnType<typeof createAuth>
 ) => {
     const router = Router();
 
-    const getAdminSession = async (req: Parameters<Parameters<typeof router.get>[1]>[0]) => {
+    const getAdminSession = async (
+        req: Parameters<Parameters<typeof router.get>[1]>[0]
+    ) => {
         const headers = new Headers();
 
         for (const [key, value] of Object.entries(req.headers)) {
@@ -47,7 +52,9 @@ export const createAdminRouter = (
             if (!session) {
                 res.status(forbidden ? 403 : 401).json({
                     success: false,
-                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
                 });
                 return;
             }
@@ -60,17 +67,55 @@ export const createAdminRouter = (
                 totalOrders,
                 pendingOrders,
                 deliveredOrders,
+                revenueResult,
             ] = await Promise.all([
-                usersCollection.countDocuments({ accountRole: 'USER' }),
-                usersCollection.countDocuments({ accountRole: 'STORE_MANAGER' }),
-                productsCollection.distinct('storeName', {
-                    storeName: { $type: 'string', $ne: '' },
+                usersCollection.countDocuments({
+                    accountRole: 'USER',
                 }),
+
+                usersCollection.countDocuments({
+                    accountRole: 'STORE_MANAGER',
+                }),
+
+                productsCollection.distinct('storeName', {
+                    storeName: {
+                        $type: 'string',
+                        $ne: '',
+                    },
+                }),
+
                 productsCollection.countDocuments(),
+
                 ordersCollection.countDocuments(),
-                ordersCollection.countDocuments({ status: 'PENDING' }),
-                ordersCollection.countDocuments({ status: 'DELIVERED' }),
+
+                ordersCollection.countDocuments({
+                    status: 'PENDING',
+                }),
+
+                ordersCollection.countDocuments({
+                    status: 'DELIVERED',
+                }),
+
+                transactionsCollection.aggregate([
+                    {
+                        $match: {
+                            paymentStatus: 'PAID',
+                        },
+                    },
+                    {
+                        $group: {
+                            _id: null,
+                            totalRevenue: {
+                                $sum: '$amount',
+                            },
+                        },
+                    },
+                ]).toArray(),
             ]);
+
+            const totalRevenue = Number(
+                revenueResult[0]?.totalRevenue ?? 0
+            );
 
             res.status(200).json({
                 success: true,
@@ -84,11 +129,11 @@ export const createAdminRouter = (
                         totalOrders,
                         pendingOrders,
                         deliveredOrders,
-                        totalRevenue: null,
+                        totalRevenue,
                     },
                     availability: {
                         stores: 'Counted from distinct product store names',
-                        revenue: 'Payment data is not available yet',
+                        revenue: 'Calculated from successful PAID transactions',
                     },
                 },
             });
@@ -110,14 +155,22 @@ export const createAdminRouter = (
             if (!session) {
                 res.status(forbidden ? 403 : 401).json({
                     success: false,
-                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
                 });
                 return;
             }
 
-            const storeNames = await productsCollection.distinct('storeName', {
-                storeName: { $type: 'string', $ne: '' },
-            });
+            const storeNames = await productsCollection.distinct(
+                'storeName',
+                {
+                    storeName: {
+                        $type: 'string',
+                        $ne: '',
+                    },
+                }
+            );
 
             const stores = storeNames
                 .filter(
@@ -150,14 +203,18 @@ export const createAdminRouter = (
             if (!session) {
                 res.status(forbidden ? 403 : 401).json({
                     success: false,
-                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
                 });
                 return;
             }
 
             const managers = await usersCollection
                 .find(
-                    { accountRole: 'STORE_MANAGER' },
+                    {
+                        accountRole: 'STORE_MANAGER',
+                    },
                     {
                         projection: {
                             _id: 1,
@@ -182,7 +239,8 @@ export const createAdminRouter = (
                     image: manager.image ?? null,
                     isActive: manager.banned !== true,
                     createdAt: manager.createdAt,
-                    assignedStoreName: manager.assignedStoreName ?? null,
+                    assignedStoreName:
+                        manager.assignedStoreName ?? null,
                 })),
             });
         } catch (error) {
@@ -203,7 +261,9 @@ export const createAdminRouter = (
             if (!session) {
                 res.status(forbidden ? 403 : 401).json({
                     success: false,
-                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
                 });
                 return;
             }
@@ -246,8 +306,15 @@ export const createAdminRouter = (
 
             if (assignedStoreName === null) {
                 await usersCollection.updateOne(
-                    { _id: new ObjectId(id), accountRole: 'STORE_MANAGER' },
-                    { $unset: { assignedStoreName: '' } }
+                    {
+                        _id: new ObjectId(id),
+                        accountRole: 'STORE_MANAGER',
+                    },
+                    {
+                        $unset: {
+                            assignedStoreName: '',
+                        },
+                    }
                 );
             } else {
                 const storeName = assignedStoreName.trim();
@@ -265,8 +332,15 @@ export const createAdminRouter = (
                 }
 
                 await usersCollection.updateOne(
-                    { _id: new ObjectId(id), accountRole: 'STORE_MANAGER' },
-                    { $set: { assignedStoreName: storeName } }
+                    {
+                        _id: new ObjectId(id),
+                        accountRole: 'STORE_MANAGER',
+                    },
+                    {
+                        $set: {
+                            assignedStoreName: storeName,
+                        },
+                    }
                 );
             }
 
@@ -296,12 +370,15 @@ export const createAdminRouter = (
     // Activate or deactivate a Store Manager
     router.patch('/store-managers/:id/status', async (req, res) => {
         try {
-            const { session, headers, forbidden } = await getAdminSession(req);
+            const { session, headers, forbidden } =
+                await getAdminSession(req);
 
             if (!session) {
                 res.status(forbidden ? 403 : 401).json({
                     success: false,
-                    message: forbidden ? 'Admin access required' : 'Unauthorized',
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
                 });
                 return;
             }
@@ -340,14 +417,17 @@ export const createAdminRouter = (
 
             if (isActive) {
                 await auth.api.unbanUser({
-                    body: { userId: id },
+                    body: {
+                        userId: id,
+                    },
                     headers,
                 });
             } else {
                 await auth.api.banUser({
                     body: {
                         userId: id,
-                        banReason: 'Account deactivated by administrator',
+                        banReason:
+                            'Account deactivated by administrator',
                     },
                     headers,
                 });
@@ -363,6 +443,143 @@ export const createAdminRouter = (
             res.status(500).json({
                 success: false,
                 message: 'Failed to update Store Manager status',
+            });
+        }
+    });
+
+    // Manage Transactions
+    router.get('/transactions', async (req, res) => {
+        try {
+            const { session, forbidden } = await getAdminSession(req);
+
+            if (!session) {
+                res.status(forbidden ? 403 : 401).json({
+                    success: false,
+                    message: forbidden
+                        ? 'Admin access required'
+                        : 'Unauthorized',
+                });
+                return;
+            }
+
+            const requestedStatus =
+                typeof req.query.status === 'string'
+                    ? req.query.status.toUpperCase()
+                    : 'ALL';
+
+            const validStatuses = [
+                'ALL',
+                'PAID',
+                'PENDING',
+                'FAILED',
+                'EXPIRED',
+            ];
+
+            if (!validStatuses.includes(requestedStatus)) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid payment status filter',
+                });
+                return;
+            }
+
+            const query: Document =
+                requestedStatus === 'ALL'
+                    ? {}
+                    : {
+                          paymentStatus:
+                              requestedStatus as PaymentStatus,
+                      };
+
+            const transactionRecords = await transactionsCollection
+                .find(query)
+                .sort({
+                    createdAt: -1,
+                })
+                .toArray();
+
+            const customerIds = transactionRecords
+                .map((transaction) => transaction.customerId)
+                .filter(
+                    (id): id is string =>
+                        typeof id === 'string' &&
+                        ObjectId.isValid(id)
+                )
+                .map((id) => new ObjectId(id));
+
+            const customers = customerIds.length
+                ? await usersCollection
+                      .find(
+                          {
+                              _id: {
+                                  $in: customerIds,
+                              },
+                          },
+                          {
+                              projection: {
+                                  name: 1,
+                                  email: 1,
+                              },
+                          }
+                      )
+                      .toArray()
+                : [];
+
+            const customerMap = new Map(
+                customers.map((customer) => [
+                    customer._id.toString(),
+                    customer,
+                ])
+            );
+
+            const transactions = transactionRecords.map(
+                (transaction) => {
+                    const customerId =
+                        typeof transaction.customerId === 'string'
+                            ? transaction.customerId
+                            : '';
+
+                    const customer = customerMap.get(customerId);
+
+                    const customerEmail =
+                        typeof transaction.customerEmail === 'string'
+                            ? transaction.customerEmail
+                            : typeof customer?.email === 'string'
+                              ? customer.email
+                              : '';
+
+                    return {
+                        id: transaction._id.toString(),
+                        transactionId:
+                            transaction.transactionId ?? '',
+                        orderNumber: transaction.orderNumber ?? '',
+                        customerName:
+                            customer?.name ??
+                            customerEmail ??
+                            'Customer',
+                        customerEmail,
+                        amount: Number(transaction.amount ?? 0),
+                        currency: transaction.currency ?? 'bdt',
+                        paymentStatus:
+                            transaction.paymentStatus ?? 'PENDING',
+                        paymentMethod:
+                            transaction.paymentMethod ?? 'STRIPE',
+                        createdAt: transaction.createdAt ?? null,
+                    };
+                }
+            );
+
+            res.status(200).json({
+                success: true,
+                message: 'Transactions retrieved successfully',
+                data: transactions,
+            });
+        } catch (error) {
+            console.error('Admin transactions error:', error);
+
+            res.status(500).json({
+                success: false,
+                message: 'Failed to retrieve transactions',
             });
         }
     });

@@ -16,6 +16,7 @@ import {
 } from './modules/orders/order.route.js';
 import { createAdminRouter } from './modules/admin/admin.route.js';
 import { createManagerRouter } from './modules/manager/manager.route.js';
+import { createAIAssistantRouter } from './modules/ai-assistant/ai-assistant.route.js';
 
 const app = express();
 const PORT: number = Number(process.env.PORT) || 5000;
@@ -102,6 +103,7 @@ app.use(
         usersCollection,
         productsCollection,
         ordersCollection,
+        transactionsCollection,
         auth
     )
 );
@@ -115,6 +117,12 @@ app.use(
         ordersCollection,
         auth
     )
+);
+
+// AI Assistant Routes
+app.use(
+    '/api/ai-assistant',
+    createAIAssistantRouter(productsCollection)
 );
 
 // Home Route
