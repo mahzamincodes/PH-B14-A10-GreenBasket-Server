@@ -1,4 +1,3 @@
-
 import { betterAuth } from 'better-auth';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { createAuthMiddleware, APIError } from 'better-auth/api';
@@ -22,6 +21,9 @@ export const createAuth = (client: MongoClient) => {
 
     const secret = process.env.BETTER_AUTH_SECRET;
     const baseURL = process.env.BETTER_AUTH_URL;
+    const clientURL =
+        process.env.CLIENT_URL || 'http://localhost:3000';
+
     const resendApiKey = process.env.RESEND_API_KEY;
     const resendFromEmail = process.env.RESEND_FROM_EMAIL;
 
@@ -43,7 +45,10 @@ export const createAuth = (client: MongoClient) => {
         secret,
         baseURL,
 
-        trustedOrigins: ['http://localhost:3000'],
+        trustedOrigins: [
+            clientURL,
+            'http://localhost:3000',
+        ],
 
         socialProviders: {
             google: {

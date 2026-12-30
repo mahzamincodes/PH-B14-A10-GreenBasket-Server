@@ -19,11 +19,16 @@ import { createManagerRouter } from './modules/manager/manager.route.js';
 import { createAIAssistantRouter } from './modules/ai-assistant/ai-assistant.route.js';
 
 const app = express();
+
 const PORT: number = Number(process.env.PORT) || 5000;
 
+const CLIENT_URL =
+    process.env.CLIENT_URL || 'http://localhost:3000';
+
+// CORS Configuration
 app.use(
     cors({
-        origin: 'http://localhost:3000',
+        origin: [CLIENT_URL, 'http://localhost:3000'],
         credentials: true,
     })
 );
@@ -58,6 +63,7 @@ export async function connectToMongoDB(): Promise<MongoClient> {
 }
 
 const connectedClient = await connectToMongoDB();
+
 const db = connectedClient.db('GreenBasket');
 
 const usersCollection = db.collection<Document>('user');
