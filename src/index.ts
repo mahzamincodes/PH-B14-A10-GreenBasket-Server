@@ -140,3 +140,5 @@ app.get('/', (_req: Request, res: Response) => {
 app.listen(PORT, () => {
     console.log(`GreenBasket server is running on port ${PORT}`);
 });
+
+export default app;
