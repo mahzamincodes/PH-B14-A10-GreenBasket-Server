@@ -335,12 +335,27 @@ export const createManagerRouter = (
                     ],
                 }),
 
+                // Calculate sales from this store's paid and delivered items.
+                // Legacy orders without storeStatuses use overall status.
                 ordersCollection.aggregate([
                     {
                         $match: {
                             'items.storeName': storeName,
                             paymentStatus: 'PAID',
-                            status: 'DELIVERED',
+                            $or: [
+                                {
+                                    storeStatuses: {
+                                        $elemMatch: {
+                                            storeName,
+                                            status: 'DELIVERED',
+                                        },
+                                    },
+                                },
+                                {
+                                    storeStatuses: { $exists: false },
+                                    status: 'DELIVERED',
+                                },
+                            ],
                         },
                     },
                     { $unwind: '$items' },
