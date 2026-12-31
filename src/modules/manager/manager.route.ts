@@ -1,3 +1,4 @@
+
 import {
     Router,
     type Request,
@@ -278,14 +279,60 @@ export const createManagerRouter = (
                     'items.storeName': storeName,
                 }),
 
+                // Count only this store's active order statuses.
+                // Legacy orders without storeStatuses use overall status.
                 ordersCollection.countDocuments({
                     'items.storeName': storeName,
-                    status: { $in: ['PENDING', 'PROCESSING'] },
+                    $or: [
+                        {
+                            storeStatuses: {
+                                $elemMatch: {
+                                    storeName,
+                                    status: {
+                                        $in: [
+                                            'PENDING',
+                                            'CONFIRMED',
+                                            'READY_FOR_DELIVERY',
+                                            'OUT_FOR_DELIVERY',
+                                            'PROCESSING',
+                                        ],
+                                    },
+                                },
+                            },
+                        },
+                        {
+                            storeStatuses: { $exists: false },
+                            status: {
+                                $in: [
+                                    'PENDING',
+                                    'CONFIRMED',
+                                    'READY_FOR_DELIVERY',
+                                    'OUT_FOR_DELIVERY',
+                                    'PROCESSING',
+                                ],
+                            },
+                        },
+                    ],
                 }),
 
+                // Count only this store's delivered orders.
+                // Legacy orders without storeStatuses use overall status.
                 ordersCollection.countDocuments({
                     'items.storeName': storeName,
-                    status: 'DELIVERED',
+                    $or: [
+                        {
+                            storeStatuses: {
+                                $elemMatch: {
+                                    storeName,
+                                    status: 'DELIVERED',
+                                },
+                            },
+                        },
+                        {
+                            storeStatuses: { $exists: false },
+                            status: 'DELIVERED',
+                        },
+                    ],
                 }),
 
                 ordersCollection.aggregate([
@@ -739,9 +786,6 @@ export const createManagerRouter = (
                         (item) => item.storeName === storeName
                     )?.status ?? order.status;
 
-                // A store's order can be advanced while it is in a non-terminal,
-                // non-cancelled state. One store's cancellation must not block
-                // another store's order from being processed.
                 const updatableStoreStatuses = [
                     'PENDING',
                     'CONFIRMED',
@@ -882,7 +926,6 @@ export const createManagerRouter = (
 
             const currentStatus = currentStoreStatus.status;
 
-            // Terminal statuses cannot be changed
             if (currentStatus === 'DELIVERED' || currentStatus === 'CANCELLED') {
                 return res.status(409).json({
                     success: false,
@@ -890,12 +933,6 @@ export const createManagerRouter = (
                 });
             }
 
-            // Allowed transitions:
-            // PENDING -> CONFIRMED or CANCELLED
-            // CONFIRMED -> READY_FOR_DELIVERY or CANCELLED
-            // READY_FOR_DELIVERY -> OUT_FOR_DELIVERY
-            // OUT_FOR_DELIVERY -> DELIVERED
-            // Legacy: PROCESSING -> READY_FOR_DELIVERY
             const validTransitions: Record<OrderStoreStatus, OrderStoreStatus[]> =
                 {
                     PENDING: ['CONFIRMED', 'CANCELLED'],
@@ -923,8 +960,6 @@ export const createManagerRouter = (
                     : item
             );
 
-            // Calculate the overall order status from per-store statuses.
-            // A single store's cancellation must not cancel another store's order.
             const activeStoreStatuses = updatedStoreStatuses.filter(
                 (item) => item.status !== 'CANCELLED'
             );
