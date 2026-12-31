@@ -51,20 +51,20 @@ const client = new MongoClient(
     `mongodb+srv://${encodeURIComponent(DB_USER)}:${encodeURIComponent(DB_PASS)}@cluster0.vznqwwk.mongodb.net/`
 );
 
-export async function connectToMongoDB(): Promise<MongoClient> {
-    try {
-        await client.connect();
-        console.log('You successfully connected to MongoDB!');
-        return client;
-    } catch (err: unknown) {
-        console.error('MongoDB connection failed:', err);
-        process.exit(1);
-    }
-}
+// export async function connectToMongoDB(): Promise<MongoClient> {
+//     try {
+//         await client.connect();
+//         console.log('You successfully connected to MongoDB!');
+//         return client;
+//     } catch (err: unknown) {
+//         console.error('MongoDB connection failed:', err);
+//         process.exit(1);
+//     }
+// }
 
-const connectedClient = await connectToMongoDB();
+// const connectedClient = await connectToMongoDB();
 
-const db = connectedClient.db('GreenBasket');
+const db = client.db('GreenBasket');
 
 const usersCollection = db.collection<Document>('user');
 const productsCollection = db.collection<Product>('products');
@@ -72,7 +72,7 @@ const ordersCollection = db.collection<Order>('orders');
 const transactionsCollection = db.collection<Document>('transactions');
 
 // Initialize Auth and Stripe
-const auth = createAuth(connectedClient);
+const auth = createAuth(client);
 const stripe = new Stripe(STRIPE_SECRET_KEY);
 
 // Better Auth Handler
