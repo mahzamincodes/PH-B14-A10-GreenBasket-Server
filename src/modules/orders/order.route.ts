@@ -30,7 +30,14 @@ interface DeliveryInfo {
 
 interface StoreOrderStatus {
     storeName: string;
-    status: 'PENDING' | 'PROCESSING' | 'DELIVERED';
+    status:
+        | 'PENDING'
+        | 'CONFIRMED'
+        | 'CANCELLED'
+        | 'READY_FOR_DELIVERY'
+        | 'OUT_FOR_DELIVERY'
+        | 'DELIVERED'
+        | 'PROCESSING';
 }
 
 type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
@@ -41,7 +48,14 @@ export interface Order extends Document {
     orderNumber: string;
     items: OrderItem[];
     deliveryInfo: DeliveryInfo;
-    status: 'PENDING' | 'PROCESSING' | 'DELIVERED' | 'CANCELLED';
+    status:
+        | 'PENDING'
+        | 'CONFIRMED'
+        | 'CANCELLED'
+        | 'READY_FOR_DELIVERY'
+        | 'OUT_FOR_DELIVERY'
+        | 'DELIVERED'
+        | 'PROCESSING';
     storeStatuses?: StoreOrderStatus[];
     paymentStatus: PaymentStatus;
     paymentMethod: 'STRIPE';

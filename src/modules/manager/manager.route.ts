@@ -17,7 +17,14 @@ interface ManagerDashboardUser extends Document {
 
 interface StoreOrderStatus {
     storeName: string;
-    status: 'PENDING' | 'PROCESSING' | 'DELIVERED';
+    status:
+        | 'PENDING'
+        | 'CONFIRMED'
+        | 'CANCELLED'
+        | 'READY_FOR_DELIVERY'
+        | 'OUT_FOR_DELIVERY'
+        | 'DELIVERED'
+        | 'PROCESSING';
 }
 
 const imageUpload = multer({
@@ -732,6 +739,17 @@ export const createManagerRouter = (
                         (item) => item.storeName === storeName
                     )?.status ?? order.status;
 
+                // A store's order can be advanced while it is in a non-terminal,
+                // non-cancelled state. One store's cancellation must not block
+                // another store's order from being processed.
+                const updatableStoreStatuses = [
+                    'PENDING',
+                    'CONFIRMED',
+                    'READY_FOR_DELIVERY',
+                    'OUT_FOR_DELIVERY',
+                    'PROCESSING',
+                ];
+
                 return {
                     _id: order._id,
                     orderNumber: order.orderNumber,
@@ -751,8 +769,8 @@ export const createManagerRouter = (
                     canUpdateStatus:
                         order.paymentStatus === 'PAID' &&
                         order.status !== 'CANCELLED' &&
-                        (currentStoreStatus === 'PENDING' ||
-                            currentStoreStatus === 'PROCESSING'),
+                        order.status !== 'DELIVERED' &&
+                        updatableStoreStatuses.includes(currentStoreStatus),
                     isSingleStoreOrder: storeNames.length === 1,
                 };
             });
@@ -788,7 +806,26 @@ export const createManagerRouter = (
                 });
             }
 
-            if (!['PROCESSING', 'DELIVERED'].includes(status)) {
+            type OrderStoreStatus =
+                | 'PENDING'
+                | 'CONFIRMED'
+                | 'CANCELLED'
+                | 'READY_FOR_DELIVERY'
+                | 'OUT_FOR_DELIVERY'
+                | 'DELIVERED'
+                | 'PROCESSING';
+
+            const allowedStoreStatuses: OrderStoreStatus[] = [
+                'PENDING',
+                'CONFIRMED',
+                'CANCELLED',
+                'READY_FOR_DELIVERY',
+                'OUT_FOR_DELIVERY',
+                'DELIVERED',
+                'PROCESSING',
+            ];
+
+            if (!allowedStoreStatuses.includes(status as OrderStoreStatus)) {
                 return res.status(400).json({
                     success: false,
                     message: 'Invalid order status',
@@ -843,13 +880,34 @@ export const createManagerRouter = (
                 });
             }
 
-            const validTransition =
-                (currentStoreStatus.status === 'PENDING' &&
-                    status === 'PROCESSING') ||
-                (currentStoreStatus.status === 'PROCESSING' &&
-                    status === 'DELIVERED');
+            const currentStatus = currentStoreStatus.status;
 
-            if (!validTransition) {
+            // Terminal statuses cannot be changed
+            if (currentStatus === 'DELIVERED' || currentStatus === 'CANCELLED') {
+                return res.status(409).json({
+                    success: false,
+                    message: 'This order status cannot be changed',
+                });
+            }
+
+            // Allowed transitions:
+            // PENDING -> CONFIRMED or CANCELLED
+            // CONFIRMED -> READY_FOR_DELIVERY or CANCELLED
+            // READY_FOR_DELIVERY -> OUT_FOR_DELIVERY
+            // OUT_FOR_DELIVERY -> DELIVERED
+            // Legacy: PROCESSING -> READY_FOR_DELIVERY
+            const validTransitions: Record<OrderStoreStatus, OrderStoreStatus[]> =
+                {
+                    PENDING: ['CONFIRMED', 'CANCELLED'],
+                    CONFIRMED: ['READY_FOR_DELIVERY', 'CANCELLED'],
+                    READY_FOR_DELIVERY: ['OUT_FOR_DELIVERY'],
+                    OUT_FOR_DELIVERY: ['DELIVERED'],
+                    DELIVERED: [],
+                    CANCELLED: [],
+                    PROCESSING: ['READY_FOR_DELIVERY'],
+                };
+
+            if (!validTransitions[currentStatus].includes(status as OrderStoreStatus)) {
                 return res.status(409).json({
                     success: false,
                     message: 'This order status transition is not allowed',
@@ -865,15 +923,43 @@ export const createManagerRouter = (
                     : item
             );
 
-            const overallStatus = updatedStoreStatuses.every(
-                (item) => item.status === 'DELIVERED'
-            )
-                ? 'DELIVERED'
-                : updatedStoreStatuses.some(
-                        (item) => item.status === 'PENDING'
-                    )
-                  ? 'PENDING'
-                  : 'PROCESSING';
+            // Calculate the overall order status from per-store statuses.
+            // A single store's cancellation must not cancel another store's order.
+            const activeStoreStatuses = updatedStoreStatuses.filter(
+                (item) => item.status !== 'CANCELLED'
+            );
+
+            let overallStatus: OrderStoreStatus;
+
+            if (activeStoreStatuses.length === 0) {
+                overallStatus = 'CANCELLED';
+            } else if (
+                activeStoreStatuses.every(
+                    (item) => item.status === 'DELIVERED'
+                )
+            ) {
+                overallStatus = 'DELIVERED';
+            } else if (
+                activeStoreStatuses.some(
+                    (item) => item.status === 'OUT_FOR_DELIVERY'
+                )
+            ) {
+                overallStatus = 'OUT_FOR_DELIVERY';
+            } else if (
+                activeStoreStatuses.some(
+                    (item) => item.status === 'READY_FOR_DELIVERY'
+                )
+            ) {
+                overallStatus = 'READY_FOR_DELIVERY';
+            } else if (
+                activeStoreStatuses.some(
+                    (item) => item.status === 'CONFIRMED'
+                )
+            ) {
+                overallStatus = 'CONFIRMED';
+            } else {
+                overallStatus = 'PENDING';
+            }
 
             const statusFilter = order.storeStatuses
                 ? { storeStatuses: order.storeStatuses }
