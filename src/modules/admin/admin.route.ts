@@ -1,3 +1,4 @@
+
 import { Router } from 'express';
 import { ObjectId } from 'mongodb';
 import type { Collection, Document } from 'mongodb';
@@ -571,6 +572,7 @@ export const createAdminRouter = (
                         paymentMethod:
                             transaction.paymentMethod ?? 'STRIPE',
                         createdAt: transaction.createdAt ?? null,
+                        paidAt: transaction.paidAt ?? null,
                     };
                 }
             );

@@ -40,7 +40,12 @@ interface StoreOrderStatus {
         | 'PROCESSING';
 }
 
-type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+type PaymentStatus =
+    | 'PENDING'
+    | 'PROCESSING'
+    | 'PAID'
+    | 'FAILED'
+    | 'EXPIRED';
 
 export interface Order extends Document {
     customerId: string;
@@ -67,6 +72,13 @@ export interface Order extends Document {
     totalAmount: number;
     createdAt: Date;
     paidAt?: Date;
+    processingAt?: Date;
+    refundId?: string;
+}
+
+interface DeductedStock {
+    productId: string;
+    quantity: number;
 }
 
 export const createOrderRouter = (
@@ -92,7 +104,9 @@ export const createOrderRouter = (
 
         console.log(
             `[auth:getCustomer] session=${session ? 'found' : 'missing'}${
-                session ? ` userId=${session.user.id} role=${session.user.accountRole}` : ''
+                session
+                    ? ` userId=${session.user.id} role=${session.user.accountRole}`
+                    : ''
             }`
         );
 
@@ -114,7 +128,9 @@ export const createOrderRouter = (
         order: Order,
         paymentStatus: PaymentStatus,
         currency: string = process.env.STRIPE_CURRENCY || 'bdt',
-        transactionId = ''
+        transactionId = '',
+        paidAt?: Date,
+        refundId?: string
     ) => {
         await transactionsCollection.updateOne(
             {
@@ -131,15 +147,57 @@ export const createOrderRouter = (
                     paymentStatus,
                     paymentMethod: 'STRIPE',
                     transactionId,
+                    ...(paidAt
+                        ? {
+                              paidAt,
+                              transactionAt: paidAt,
+                          }
+                        : {}),
+                    ...(refundId ? { refundId } : {}),
                 },
                 $setOnInsert: {
                     createdAt: order.createdAt,
+                },
+                $unset: {
+                    ...(!paidAt
+                        ? {
+                              paidAt: '',
+                              transactionAt: '',
+                          }
+                        : {}),
+                    ...(!refundId
+                        ? {
+                              refundId: '',
+                          }
+                        : {}),
                 },
             },
             {
                 upsert: true,
             }
         );
+    };
+
+    // Restore stock if a multi-product deduction cannot be completed
+    const restoreStock = async (deductedItems: DeductedStock[]) => {
+        for (const item of [...deductedItems].reverse()) {
+            const result = await productsCollection.updateOne(
+                {
+                    _id: new ObjectId(item.productId),
+                },
+                {
+                    $inc: {
+                        stock: item.quantity,
+                    },
+                }
+            );
+
+            if (result.modifiedCount !== 1) {
+                throw new Error(
+                    `Failed to restore stock for product ${item.productId}`
+                );
+            }
+        }
     };
 
     // Process a confirmed Stripe payment exactly once
@@ -154,58 +212,277 @@ export const createOrderRouter = (
         const transactionId =
             typeof checkoutSession.payment_intent === 'string'
                 ? checkoutSession.payment_intent
-                : checkoutSession.id;
+                : checkoutSession.payment_intent?.id || checkoutSession.id;
 
-        const updateResult = await ordersCollection.updateOne(
+        // Claim this order before changing stock.
+        // Duplicate webhook calls cannot claim the same pending order.
+        const claimResult = await ordersCollection.updateOne(
             {
                 _id: order._id,
                 paymentStatus: 'PENDING',
             },
             {
                 $set: {
-                    paymentStatus: 'PAID',
-                    status: 'PENDING',
-                    storeStatuses:
-                        order.storeStatuses ??
-                        [
-                            ...new Set(
-                                order.items.map((item) => item.storeName)
-                            ),
-                        ].map((storeName) => ({
-                            storeName,
-                            status: 'PENDING' as const,
-                        })),
+                    paymentStatus: 'PROCESSING',
+                    processingAt: new Date(),
                     transactionId,
-                    paidAt: new Date(),
                 },
             }
         );
 
-        // Prevent duplicate stock deduction
-        if (updateResult.modifiedCount === 0) {
+        if (claimResult.modifiedCount !== 1) {
             return;
         }
 
-        for (const item of order.items) {
-            await productsCollection.updateOne(
+        const deductedItems: DeductedStock[] = [];
+
+        try {
+            // Atomically deduct stock only when sufficient stock exists.
+            for (const item of order.items) {
+                const result = await productsCollection.updateOne(
+                    {
+                        _id: new ObjectId(item.productId),
+                        stock: { $gte: item.quantity },
+                        isActive: true,
+                    },
+                    {
+                        $inc: {
+                            stock: -item.quantity,
+                        },
+                    }
+                );
+
+                if (result.modifiedCount !== 1) {
+                    throw new Error(
+                        `INSUFFICIENT_STOCK:${item.productId}`
+                    );
+                }
+
+                deductedItems.push({
+                    productId: item.productId,
+                    quantity: item.quantity,
+                });
+            }
+        } catch (stockError) {
+            // Restore every product already deducted in this order.
+            try {
+                await restoreStock(deductedItems);
+            } catch (rollbackError) {
+                console.error(
+                    'Stock rollback failed:',
+                    rollbackError
+                );
+
+                // Keep PROCESSING so another webhook cannot deduct stock again.
+                throw rollbackError;
+            }
+
+            const isInsufficientStock =
+                stockError instanceof Error &&
+                stockError.message.startsWith('INSUFFICIENT_STOCK:');
+
+            if (!isInsufficientStock) {
+                await ordersCollection.updateOne(
+                    {
+                        _id: order._id,
+                        paymentStatus: 'PROCESSING',
+                    },
+                    {
+                        $set: {
+                            paymentStatus: 'PENDING',
+                        },
+                        $unset: {
+                            processingAt: '',
+                        },
+                    }
+                );
+
+                throw stockError;
+            }
+
+            // The customer has already paid, so refund the Stripe payment.
+            const paymentIntentId =
+                typeof checkoutSession.payment_intent === 'string'
+                    ? checkoutSession.payment_intent
+                    : checkoutSession.payment_intent?.id;
+
+            if (!paymentIntentId) {
+                await ordersCollection.updateOne(
+                    {
+                        _id: order._id,
+                        paymentStatus: 'PROCESSING',
+                    },
+                    {
+                        $set: {
+                            paymentStatus: 'PENDING',
+                        },
+                        $unset: {
+                            processingAt: '',
+                        },
+                    }
+                );
+
+                throw new Error(
+                    'Cannot refund payment: Stripe PaymentIntent is missing.'
+                );
+            }
+
+            let refund: Stripe.Refund;
+
+            try {
+                refund = await stripe.refunds.create(
+                    {
+                        payment_intent: paymentIntentId,
+                    },
+                    {
+                        idempotencyKey: `greenbasket-stock-refund-${order._id.toString()}`,
+                    }
+                );
+            } catch (refundError) {
+                // Keep the payment eligible for a later webhook retry.
+                await ordersCollection.updateOne(
+                    {
+                        _id: order._id,
+                        paymentStatus: 'PROCESSING',
+                    },
+                    {
+                        $set: {
+                            paymentStatus: 'PENDING',
+                        },
+                        $unset: {
+                            processingAt: '',
+                        },
+                    }
+                );
+
+                console.error('Stripe refund failed:', refundError);
+                throw refundError;
+            }
+
+            const paidAt = new Date();
+
+            const failedOrderResult = await ordersCollection.updateOne(
                 {
-                    _id: new ObjectId(item.productId),
+                    _id: order._id,
+                    paymentStatus: 'PROCESSING',
                 },
                 {
-                    $inc: {
-                        stock: -item.quantity,
+                    $set: {
+                        paymentStatus: 'FAILED',
+                        status: 'CANCELLED',
+                        transactionId,
+                        paidAt,
+                        refundId: refund.id,
+                    },
+                    $unset: {
+                        processingAt: '',
                     },
                 }
             );
+
+            if (failedOrderResult.modifiedCount !== 1) {
+                throw new Error(
+                    `Could not update refunded order ${order._id.toString()}`
+                );
+            }
+
+            await saveTransaction(
+                order,
+                'FAILED',
+                checkoutSession.currency || 'bdt',
+                transactionId,
+                paidAt,
+                refund.id
+            );
+
+            console.warn(
+                `Order ${order.orderNumber} was refunded because stock was insufficient. Refund: ${refund.id}`
+            );
+
+            return;
         }
 
-        // Update the existing PENDING transaction to PAID
-        await saveTransaction(
-            order,
-            'PAID',
-            checkoutSession.currency || 'bdt',
-            transactionId
-        );
+        // All products have sufficient stock and have been deducted.
+        const paidAt = new Date();
+
+        try {
+            // Store payment time and transaction details.
+            await saveTransaction(
+                order,
+                'PAID',
+                checkoutSession.currency || 'bdt',
+                transactionId,
+                paidAt
+            );
+
+            const paidOrderResult = await ordersCollection.updateOne(
+                {
+                    _id: order._id,
+                    paymentStatus: 'PROCESSING',
+                },
+                {
+                    $set: {
+                        paymentStatus: 'PAID',
+                        status: 'PENDING',
+                        storeStatuses:
+                            order.storeStatuses ??
+                            [
+                                ...new Set(
+                                    order.items.map((item) => item.storeName)
+                                ),
+                            ].map((storeName) => ({
+                                storeName,
+                                status: 'PENDING' as const,
+                            })),
+                        transactionId,
+                        paidAt,
+                    },
+                    $unset: {
+                        processingAt: '',
+                    },
+                }
+            );
+
+            if (paidOrderResult.modifiedCount !== 1) {
+                throw new Error(
+                    `Could not mark order ${order._id.toString()} as paid`
+                );
+            }
+        } catch (error) {
+            // Undo stock deductions if the payment/order update could not finish.
+            try {
+                await restoreStock(deductedItems);
+
+                await ordersCollection.updateOne(
+                    {
+                        _id: order._id,
+                        paymentStatus: 'PROCESSING',
+                    },
+                    {
+                        $set: {
+                            paymentStatus: 'PENDING',
+                        },
+                        $unset: {
+                            processingAt: '',
+                        },
+                    }
+                );
+
+                await saveTransaction(
+                    order,
+                    'PENDING',
+                    checkoutSession.currency || 'bdt',
+                    ''
+                );
+            } catch (rollbackError) {
+                console.error(
+                    'Payment processing rollback failed:',
+                    rollbackError
+                );
+            }
+
+            throw error;
+        }
     };
 
     // Customer Dashboard
@@ -364,7 +641,6 @@ export const createOrderRouter = (
                     });
                 }
 
-                // Update the matching transaction
                 await saveTransaction(
                     order,
                     'EXPIRED',
@@ -583,7 +859,6 @@ export const createOrderRouter = (
                 }
             );
 
-            // Save PENDING transaction when checkout is created
             await saveTransaction(
                 order,
                 'PENDING',
@@ -682,7 +957,6 @@ export const createOrderRouter = (
                     });
                 }
 
-                // Reconcile payment if Stripe confirms it
                 if (
                     checkoutSession.payment_status === 'paid' &&
                     order.paymentStatus === 'PENDING'
@@ -704,6 +978,7 @@ export const createOrderRouter = (
                     deliveryCharge: updatedOrder?.deliveryCharge,
                     totalAmount: updatedOrder?.totalAmount,
                     createdAt: updatedOrder?.createdAt,
+                    paidAt: updatedOrder?.paidAt,
                 });
             } catch (error) {
                 console.error('Checkout verification error:', error);
@@ -801,7 +1076,7 @@ export const createOrderRouter = (
                     });
 
                     if (order && order.paymentStatus === 'PENDING') {
-                        await ordersCollection.updateOne(
+                        const result = await ordersCollection.updateOne(
                             {
                                 _id: order._id,
                                 paymentStatus: 'PENDING',
@@ -814,12 +1089,14 @@ export const createOrderRouter = (
                             }
                         );
 
-                        await saveTransaction(
-                            order,
-                            'EXPIRED',
-                            checkoutSession.currency || 'bdt',
-                            ''
-                        );
+                        if (result.modifiedCount === 1) {
+                            await saveTransaction(
+                                order,
+                                'EXPIRED',
+                                checkoutSession.currency || 'bdt',
+                                ''
+                            );
+                        }
                     }
                 }
             }
@@ -838,7 +1115,7 @@ export const createOrderRouter = (
                     });
 
                     if (order && order.paymentStatus === 'PENDING') {
-                        await ordersCollection.updateOne(
+                        const result = await ordersCollection.updateOne(
                             {
                                 _id: order._id,
                                 paymentStatus: 'PENDING',
@@ -851,17 +1128,20 @@ export const createOrderRouter = (
                             }
                         );
 
-                        const transactionId =
-                            typeof checkoutSession.payment_intent === 'string'
-                                ? checkoutSession.payment_intent
-                                : '';
+                        if (result.modifiedCount === 1) {
+                            const transactionId =
+                                typeof checkoutSession.payment_intent ===
+                                'string'
+                                    ? checkoutSession.payment_intent
+                                    : checkoutSession.payment_intent?.id || '';
 
-                        await saveTransaction(
-                            order,
-                            'FAILED',
-                            checkoutSession.currency || 'bdt',
-                            transactionId
-                        );
+                            await saveTransaction(
+                                order,
+                                'FAILED',
+                                checkoutSession.currency || 'bdt',
+                                transactionId
+                            );
+                        }
                     }
                 }
             }
