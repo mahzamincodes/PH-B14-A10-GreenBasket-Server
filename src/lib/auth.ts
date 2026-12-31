@@ -5,6 +5,7 @@ import { admin } from 'better-auth/plugins';
 import { defaultAc } from 'better-auth/plugins/admin/access';
 import { Resend } from 'resend';
 import type { MongoClient } from 'mongodb';
+import type { BetterAuthAdvancedOptions } from 'better-auth';
 
 const adminRole = defaultAc.newRole({
     user: ['list', 'ban'],
@@ -37,6 +38,28 @@ export const createAuth = (client: MongoClient) => {
 
     const resend = new Resend(resendApiKey);
 
+    // When the frontend and backend are on separate domains (e.g. Vercel +
+    // Render), the session cookie is cross-site. Browsers only forward
+    // cross-site cookies when SameSite=None and Secure=true. We force
+    // SameSite=None only over HTTPS/production so localhost (http) keeps the
+    // default Lax behavior and keeps working unchanged.
+    const isSecureContext =
+        typeof baseURL === 'string' && baseURL.startsWith('https://');
+
+    const advanced: BetterAuthAdvancedOptions = isSecureContext
+        ? {
+              defaultCookieAttributes: {
+                  sameSite: 'none' as const,
+              },
+          }
+        : {};
+
+    console.log(
+        `[better-auth] initialized | baseURL=${baseURL} | secureContext=${isSecureContext} | sameSite=${
+            isSecureContext ? 'none' : 'lax'
+        }`
+    );
+
     return betterAuth({
         database: mongodbAdapter(db, {
             client,
@@ -44,6 +67,7 @@ export const createAuth = (client: MongoClient) => {
 
         secret,
         baseURL,
+        advanced,
 
         trustedOrigins: [
             clientURL,

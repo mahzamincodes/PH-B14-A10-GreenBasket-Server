@@ -73,6 +73,14 @@ export const createManagerRouter = (
 
         const session = await auth.api.getSession({ headers });
 
+        console.log(
+            `[auth:getManagerStore] session=${session ? 'found' : 'missing'}${
+                session?.user
+                    ? ` userId=${session.user.id} role=${session.user.accountRole}`
+                    : ''
+            }`
+        );
+
         if (!session?.user) {
             res.status(401).json({
                 success: false,

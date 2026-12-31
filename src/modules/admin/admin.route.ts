@@ -32,6 +32,12 @@ export const createAdminRouter = (
 
         const session = await auth.api.getSession({ headers });
 
+        console.log(
+            `[auth:getAdminSession] session=${session ? 'found' : 'missing'}${
+                session ? ` userId=${session.user.id} role=${session.user.accountRole}` : ''
+            }`
+        );
+
         if (!session) return { session: null, headers };
 
         if (

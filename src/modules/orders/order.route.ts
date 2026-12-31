@@ -76,6 +76,12 @@ export const createOrderRouter = (
 
         const session = await auth.api.getSession({ headers });
 
+        console.log(
+            `[auth:getCustomer] session=${session ? 'found' : 'missing'}${
+                session ? ` userId=${session.user.id} role=${session.user.accountRole}` : ''
+            }`
+        );
+
         if (!session) {
             res.status(401).json({ message: 'Unauthorized' });
             return null;
