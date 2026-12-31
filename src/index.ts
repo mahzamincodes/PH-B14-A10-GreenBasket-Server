@@ -48,7 +48,7 @@ if (!STRIPE_SECRET_KEY) {
 
 // MongoDB Connection
 const client = new MongoClient(
-    `mongodb+srv://${encodeURIComponent(DB_USER)}:${encodeURIComponent(DB_PASS)}@cluster0.vznqwwk.mongodb.net/`
+    `mongodb://greenbasket_admin:WCAihyp9v5e9kVnu@ac-jnvce7a-shard-00-00.vznqwwk.mongodb.net:27017,ac-jnvce7a-shard-00-01.vznqwwk.mongodb.net:27017,ac-jnvce7a-shard-00-02.vznqwwk.mongodb.net:27017/?ssl=true&replicaSet=atlas-135xtv-shard-0&authSource=admin`
 );
 
 // export async function connectToMongoDB(): Promise<MongoClient> {
